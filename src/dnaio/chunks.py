@@ -81,6 +81,19 @@ def _fastq_head(buf: bytes | bytearray, end: int | None = None) -> int:
     return right + 1  # type: ignore
 
 
+def _fastq_tail_quality_matches(buf: bytearray, end: int) -> bool:
+    """Check sequence and quality lengths in a single final FASTQ record."""
+    seq_start = buf.index(b"\n", 0, end) + 1
+    seq_end = buf.index(b"\n", seq_start, end)
+    quality_start = buf.index(b"\n", seq_end + 1, end) + 1
+    quality_end = end - (buf[end - 1] == ord("\n"))
+    if seq_end > seq_start and buf[seq_end - 1] == ord("\r"):
+        seq_end -= 1
+    if quality_end > quality_start and buf[quality_end - 1] == ord("\r"):
+        quality_end -= 1
+    return seq_end - seq_start == quality_end - quality_start
+
+
 def read_chunks(
     f: BufferedIOBase, buffer_size: int = 4 * 1024**2
 ) -> Iterator[memoryview]:
@@ -189,10 +202,13 @@ def read_paired_chunks(
     if buffer_size < 6:
         raise ValueError("Buffer size too small")
 
-    buf1 = bytearray(buffer_size)
-    buf2 = bytearray(buffer_size)
+    # One spare byte past buffer_size holds a byte read ahead when a buffer is
+    # full. It lets a FASTA record that exactly fills the buffer be recognized
+    # as complete when the next record's '>' follows it. Chunks never include it.
+    buf1 = bytearray(buffer_size + 1)
+    buf2 = bytearray(buffer_size + 1)
 
-    # Read one byte to make sure we are processing FASTQ
+    # Read one byte from each file to detect format and empty files
     start1 = f.readinto(memoryview(buf1)[0:1])
     start2 = f2.readinto(memoryview(buf2)[0:1])
 
@@ -200,62 +216,180 @@ def read_paired_chunks(
         return
 
     if (start1 == 0) != (start2 == 0):
-        i = 2 if start1 == 0 else 1
+        i = 1 if start1 == 0 else 2
         raise FileFormatError(
             f"Paired-end reads not in sync: File with R{i} reads is empty and the other is not",
             line=None,
         )
 
-    if buf1[:1] == b"@" != buf2[:1] == b"@":
-        raise FileFormatError(
-            "Paired-end data must be in FASTQ format when using multiple cores",
-            line=None,
-        )
-
-    if buf1[:1] == b"@":
+    if buf1[:1] == b"@" and buf2[:1] == b"@":
         file_format = "FASTQ"
         paired_heads = _paired_fastq_heads
-    elif buf1[:1] == b">":
+    elif buf1[:1] == b">" and buf2[:1] == b">":
         file_format = "FASTA"
         paired_heads = _paired_fasta_heads
-    else:
+    elif buf1[:1] not in (b"@", b">") or buf2[:1] not in (b"@", b">"):
+        bad = buf1[:1] if buf1[:1] not in (b"@", b">") else buf2[:1]
         raise FileFormatError(
             "First character in input file must be '@' (FASTQ) or '>' (FASTA), "
-            f"but found {buf1[:1]}",
+            f"but found {bad!r}",
+            line=None,
+        )
+    else:
+        raise FileFormatError(
+            "Paired-end input files must have the same format (both FASTA or both FASTQ), "
+            f"but first characters are {buf1[:1]!r} and {buf2[:1]!r}",
             line=None,
         )
 
+    eof1 = False
+    eof2 = False
     while True:
-        if start1 == len(buf1) and start2 == len(buf2):
-            raise ValueError(
-                f"FASTA/FASTQ records do not fit into buffer of size {buffer_size}"
-            )
-        bufend1 = f.readinto(memoryview(buf1)[start1:]) + start1
-        bufend2 = f2.readinto(memoryview(buf2)[start2:]) + start2
-        if start1 == bufend1 and start2 == bufend2:
-            break
+        if not eof1 and start1 < buffer_size:
+            n1 = f.readinto(memoryview(buf1)[start1:buffer_size])
+            if n1 == 0:
+                eof1 = True
+            bufend1 = start1 + n1
+        else:
+            bufend1 = start1
+
+        if not eof2 and start2 < buffer_size:
+            n2 = f2.readinto(memoryview(buf2)[start2:buffer_size])
+            if n2 == 0:
+                eof2 = True
+            bufend2 = start2 + n2
+        else:
+            bufend2 = start2
 
         end1, end2 = paired_heads(buf1, buf2, bufend1, bufend2)
         assert end1 <= bufend1
         assert end2 <= bufend2
 
-        if end1 > 0 or end2 > 0 or file_format == "FASTA":
+        if end1 > 0 or end2 > 0:
             yield (memoryview(buf1)[0:end1], memoryview(buf2)[0:end2])
-        else:
-            assert end1 == 0 and end2 == 0
-            extra = ""
-            if bufend1 == 0 or bufend2 == 0:
-                i = 1 if bufend1 == 0 else 2
-                extra = f". File {i} ended, but more data found in the other file"
+            start1 = bufend1 - end1
+            assert start1 >= 0
+            buf1[0:start1] = buf1[end1:bufend1]
+            start2 = bufend2 - end2
+            assert start2 >= 0
+            buf2[0:start2] = buf2[end2:bufend2]
+            continue
+
+        assert end1 == 0 and end2 == 0
+        if file_format == "FASTA" and (bufend1 > start1 or bufend2 > start2):
+            # Preserve the empty pair when a read finds no paired FASTA boundary.
+            yield (memoryview(buf1)[:0], memoryview(buf2)[:0])
+
+        if (eof1 and bufend1 == 0 and bufend2 > 0) or (
+            eof2 and bufend2 == 0 and bufend1 > 0
+        ):
+            i = 1 if (eof1 and bufend1 == 0) else 2
             raise FileFormatError(
-                f"Premature end of paired-end input{extra}.", line=None
+                f"Premature end of paired-end input. File {i} ended, "
+                "but more data found in the other file.",
+                line=None,
             )
-        start1 = bufend1 - end1
-        assert start1 >= 0
-        buf1[0:start1] = buf1[end1:bufend1]
-        start2 = bufend2 - end2
-        assert start2 >= 0
-        buf2[0:start2] = buf2[end2:bufend2]
+
+        blocked1 = eof1 or bufend1 == buffer_size
+        blocked2 = eof2 or bufend2 == buffer_size
+        if not (blocked1 and blocked2):
+            start1 = bufend1
+            start2 = bufend2
+            continue
+
+        # Both buffers are full or at EOF: read one byte ahead into the spare byte
+        peeked1 = peeked2 = 0
+        if not eof1:
+            peeked1 = f.readinto(memoryview(buf1)[bufend1 : bufend1 + 1])
+            eof1 = peeked1 == 0
+        if not eof2:
+            peeked2 = f2.readinto(memoryview(buf2)[bufend2 : bufend2 + 1])
+            eof2 = peeked2 == 0
+
+        if file_format == "FASTA" and (peeked1 or peeked2):
+            # A '>' right after a full buffer ending in '\n' completes its last
+            # record. Record ends found this way are still <= buffer_size.
+            end1, end2 = _paired_fasta_heads(
+                buf1, buf2, bufend1 + peeked1, bufend2 + peeked2
+            )
+            if end1 > 0 or end2 > 0:
+                assert end1 <= bufend1 and end2 <= bufend2
+                bufend1 += peeked1
+                bufend2 += peeked2
+                yield (memoryview(buf1)[0:end1], memoryview(buf2)[0:end2])
+                start1 = bufend1 - end1
+                buf1[0:start1] = buf1[end1:bufend1]
+                start2 = bufend2 - end2
+                buf2[0:start2] = buf2[end2:bufend2]
+                continue
+
+        if eof1 and eof2:
+            if bufend1 > 0 and bufend2 > 0:
+                if file_format == "FASTA":
+                    n_rec1 = buf1.count(b"\n>", 0, bufend1)
+                    n_rec2 = buf2.count(b"\n>", 0, bufend2)
+                    if n_rec1 != n_rec2:
+                        i = 1 if n_rec1 < n_rec2 else 2
+                        raise FileFormatError(
+                            f"Premature end of paired-end input. File {i} ended, "
+                            "but more data found in the other file.",
+                            line=None,
+                        )
+                else:
+                    n_nl1 = buf1.count(b"\n", 0, bufend1)
+                    n_nl2 = buf2.count(b"\n", 0, bufend2)
+                    ends_nl1 = buf1[bufend1 - 1] == ord("\n")
+                    ends_nl2 = buf2[bufend2 - 1] == ord("\n")
+                    if (
+                        n_nl1 < 3
+                        or (n_nl1 == 3 and ends_nl1)
+                        or n_nl2 < 3
+                        or (n_nl2 == 3 and ends_nl2)
+                    ):
+                        raise FileFormatError(
+                            "Premature end of paired-end input.", line=None
+                        )
+                    extra1 = n_nl1 > 4 or (n_nl1 == 4 and not ends_nl1)
+                    extra2 = n_nl2 > 4 or (n_nl2 == 4 and not ends_nl2)
+                    if extra1 != extra2:
+                        i = 1 if extra2 else 2
+                        raise FileFormatError(
+                            f"Premature end of paired-end input. File {i} ended, "
+                            "but more data found in the other file.",
+                            line=None,
+                        )
+                    # At least one mate lacks a fourth newline (otherwise
+                    # paired_heads would have yielded). A missing final LF
+                    # is allowed only if the quality line is complete.
+                    if not (
+                        _fastq_tail_quality_matches(buf1, bufend1)
+                        and _fastq_tail_quality_matches(buf2, bufend2)
+                    ):
+                        raise FileFormatError(
+                            "Premature end of paired-end input.", line=None
+                        )
+            start1 = bufend1
+            start2 = bufend2
+            break
+
+        if eof1 or eof2:
+            full_buf = buf2 if eof1 else buf1
+            full_end = bufend2 if eof1 else bufend1
+            full_peeked = peeked2 if eof1 else peeked1
+            ended_i = 1 if eof1 else 2
+            if file_format == "FASTA":
+                has_extra_record = full_buf.count(b"\n>", 0, full_end + full_peeked) > 0
+            else:
+                has_extra_record = full_buf.count(b"\n", 0, full_end) >= 4
+            if has_extra_record:
+                raise FileFormatError(
+                    f"Premature end of paired-end input. File {ended_i} ended, "
+                    "but more data found in the other file.",
+                    line=None,
+                )
+        raise ValueError(
+            f"FASTA/FASTQ records do not fit into buffer of size {buffer_size}"
+        )
 
     if start1 > 0 or start2 > 0:
         yield (memoryview(buf1)[0:start1], memoryview(buf2)[0:start2])
